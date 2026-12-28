@@ -55,7 +55,20 @@ public sealed class SccacheStorageSettings
     public string? S3Region { get; set; }
     public string? S3KeyPrefix { get; set; }
     public string? S3Endpoint { get; set; }       // for S3-compatible (MinIO etc.)
+
+    /// <summary>
+    /// Addressing style. <c>false</c> asks for virtual-host style (<c>bucket.host</c>) through
+    /// <c>SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE</c>, which sccache reads from 0.11.0 on; <c>true</c> or null is
+    /// path style (<c>host/bucket</c>), sccache's default.
+    /// </summary>
     public bool? S3UsePathStyle { get; set; }
+
+    /// <summary>
+    /// Force the protocol of the endpoint (<c>SCCACHE_S3_USE_SSL</c>): <c>true</c> is HTTPS and <c>false</c> is HTTP,
+    /// whatever scheme the endpoint has. Null leaves the endpoint's own scheme alone.
+    /// </summary>
+    public bool? S3UseSsl { get; set; }
+
     public bool? S3NoCredentials { get; set; }    // for public-read buckets
 
     // Azure Blob
@@ -70,7 +83,17 @@ public sealed class SccacheStorageSettings
     public string? GcsKeyPrefix { get; set; }
 
     // Redis
+
+    /// <summary>
+    /// Address of a single Redis node (<c>SCCACHE_REDIS_ENDPOINT</c>), for example <c>redis://host:6379</c>.
+    /// A user name, password or <c>?db=</c> in it is passed to sccache in the separate variables; prefer
+    /// <see cref="RedisPassword"/>, because this property is a plain string.
+    /// </summary>
     public string? RedisUrl { get; set; }
+
+    /// <summary>User name for a Redis with ACL users (<c>SCCACHE_REDIS_USERNAME</c>).</summary>
+    public string? RedisUsername { get; set; }
+
     public Secret? RedisPassword { get; set; }
     public int? RedisDb { get; set; }
     public int? RedisTtlSeconds { get; set; }
@@ -107,14 +130,43 @@ public sealed class SccacheStorageSettings
 
     public SccacheStorageSettings SetLocal(string dir, string? cacheSize = null) { LocalDir = dir; LocalCacheSize = cacheSize; return this; }
     public SccacheStorageSettings SetS3(string bucket, string region, string? keyPrefix = null) { S3Bucket = bucket; S3Region = region; S3KeyPrefix = keyPrefix; return this; }
+
+    /// <summary>
+    /// Use an S3-compatible server (MinIO, R2, ...) instead of AWS.
+    /// </summary>
+    /// <param name="endpoint">
+    /// The server's URL. Write the scheme: sccache connects with the one given here. Without a scheme the
+    /// connection is HTTPS with path style and HTTP with virtual-host style, unless <see cref="SetS3UseSsl"/> decides.
+    /// </param>
+    /// <param name="usePathStyle">
+    /// <c>true</c> (default) addresses the bucket as <c>host/bucket</c>, <c>false</c> as <c>bucket.host</c>
+    /// (sccache 0.11.0 or newer).
+    /// </param>
     public SccacheStorageSettings SetS3Endpoint(string endpoint, bool usePathStyle = true) { S3Endpoint = endpoint; S3UsePathStyle = usePathStyle; return this; }
+
+    /// <summary>Force HTTPS (<c>true</c>) or HTTP (<c>false</c>) for the S3 endpoint, overriding the scheme in its URL.</summary>
+    public SccacheStorageSettings SetS3UseSsl(bool v = true) { S3UseSsl = v; return this; }
+
     public SccacheStorageSettings SetS3NoCredentials(bool v = true) { S3NoCredentials = v; return this; }
     public SccacheStorageSettings SetAzureBlob(string container, Secret connectionString, string? keyPrefix = null)
         { AzureBlobContainer = container; AzureConnectionString = connectionString; AzureBlobKeyPrefix = keyPrefix; return this; }
     public SccacheStorageSettings SetGcs(string bucket, string? keyPath = null, string? rwMode = null, string? keyPrefix = null)
         { GcsBucket = bucket; GcsKeyPath = keyPath; GcsRwMode = rwMode; GcsKeyPrefix = keyPrefix; return this; }
+
+    /// <summary>Use a single Redis node.</summary>
+    /// <param name="url">
+    /// The node's address, for example <c>redis://host:6379</c> (<c>rediss://</c> for TLS). A user name, password or
+    /// <c>?db=</c> in the URL still works, but not together with the same value given separately.
+    /// </param>
+    /// <param name="password">The password, masked in Tamp's output.</param>
+    /// <param name="db">The database number; sccache's default is 0.</param>
+    /// <param name="ttlSeconds">Lifetime of a cache entry.</param>
     public SccacheStorageSettings SetRedis(string url, Secret? password = null, int? db = null, int? ttlSeconds = null)
         { RedisUrl = url; RedisPassword = password; RedisDb = db; RedisTtlSeconds = ttlSeconds; return this; }
+
+    /// <summary>User name for a Redis with ACL users. Call it next to <see cref="SetRedis"/>, which takes the password.</summary>
+    public SccacheStorageSettings SetRedisUsername(string username) { RedisUsername = username; return this; }
+
     public SccacheStorageSettings SetMemcached(string endpoint, int? ttlSeconds = null) { MemcachedEndpoint = endpoint; MemcachedTtlSeconds = ttlSeconds; return this; }
     public SccacheStorageSettings SetGitHubActionsCache(string? version = null) { GitHubActionsCacheEnabled = true; GitHubActionsCacheVersion = version; return this; }
 
@@ -148,7 +200,9 @@ public sealed class SccacheStorageSettings
         if (S3Region is not null) env["SCCACHE_REGION"] = S3Region;
         if (S3KeyPrefix is not null || s3Scope is not null) env["SCCACHE_S3_KEY_PREFIX"] = KeyPrefix(S3KeyPrefix, s3Scope);
         if (S3Endpoint is not null) env["SCCACHE_ENDPOINT"] = S3Endpoint;
-        if (S3UsePathStyle is bool ups) env["SCCACHE_S3_USE_SSL"] = ups ? "true" : "false";
+        // #22: addressing style and TLS are two separate switches in sccache.
+        if (S3UsePathStyle is false) env["SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE"] = "true";
+        if (ResolveS3UseSsl() is bool ssl) env["SCCACHE_S3_USE_SSL"] = ssl ? "true" : "false";
         if (S3NoCredentials is true) env["SCCACHE_S3_NO_CREDENTIALS"] = "true";
 
         var azureScope = AzureBlobContainer is not null ? scope : null;
@@ -164,9 +218,13 @@ public sealed class SccacheStorageSettings
         if (GcsKeyPrefix is not null || gcsScope is not null)
             env["SCCACHE_GCS_KEY_PREFIX"] = KeyPrefix(GcsKeyPrefix, gcsScope);
 
-        if (RedisUrl is not null) env["SCCACHE_REDIS"] = RedisUrl;
-        if (RedisPassword is not null) env["SCCACHE_REDIS_PASSWORD"] = RedisPassword.Reveal();
-        if (RedisDb is int rd) env["SCCACHE_REDIS_DB"] = rd.ToString();
+        // #21: SCCACHE_REDIS (the old full-URL variable) refuses to be combined with a user name, password or db;
+        // SCCACHE_REDIS_ENDPOINT takes them.
+        var redis = ResolveRedis();
+        if (redis.Endpoint is not null) env["SCCACHE_REDIS_ENDPOINT"] = redis.Endpoint;
+        if (redis.Username is not null) env["SCCACHE_REDIS_USERNAME"] = redis.Username;
+        if (redis.Password is not null) env["SCCACHE_REDIS_PASSWORD"] = redis.Password.Reveal();
+        if (redis.Db is not null) env["SCCACHE_REDIS_DB"] = redis.Db;
         if (RedisTtlSeconds is int rt) env["SCCACHE_REDIS_EXPIRATION"] = rt.ToString();
 
         if (MemcachedEndpoint is not null) env["SCCACHE_MEMCACHED"] = MemcachedEndpoint;
@@ -180,6 +238,61 @@ public sealed class SccacheStorageSettings
             : GitHubActionsCacheVersion;
         if (ghaVersion is not null) env["SCCACHE_GHA_VERSION"] = ghaVersion;
     }
+
+    /// <summary>
+    /// The protocol override to emit, or null for none. sccache uses HTTP for an endpoint without a scheme, where
+    /// this package has always meant HTTPS for a path-style endpoint; that case keeps its encryption.
+    /// </summary>
+    private bool? ResolveS3UseSsl()
+    {
+        if (S3UseSsl is not null) return S3UseSsl;
+        var hasScheme = S3Endpoint?.Contains("://", StringComparison.Ordinal) ?? true;
+        return S3UsePathStyle is true && !hasScheme ? true : null;
+    }
+
+    /// <summary>
+    /// Split credentials and <c>?db=</c> out of <see cref="RedisUrl"/>. sccache honours them inside SCCACHE_REDIS but
+    /// silently ignores them inside SCCACHE_REDIS_ENDPOINT, so they have to travel in variables of their own.
+    /// </summary>
+    private (string? Endpoint, string? Username, Secret? Password, string? Db) ResolveRedis()
+    {
+        var endpoint = RedisUrl;
+        var username = RedisUsername;
+        var password = RedisPassword;
+        var db = RedisDb?.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (endpoint is null) return (null, username, password, db);
+
+        var query = endpoint.IndexOf('?', StringComparison.Ordinal);
+        var urlDb = query < 0 ? null : endpoint[(query + 1)..].Split('&')
+            .Where(p => p.StartsWith("db=", StringComparison.Ordinal))
+            .Select(p => p["db=".Length..])
+            .LastOrDefault();
+        if (!string.IsNullOrEmpty(urlDb))
+        {
+            db = db is null ? urlDb : throw RedisConflict("database number");
+            endpoint = endpoint[..query];   // db is the only parameter sccache reads
+        }
+
+        var scheme = endpoint.IndexOf("://", StringComparison.Ordinal);
+        var start = scheme < 0 ? 0 : scheme + "://".Length;
+        var end = endpoint.IndexOfAny(['/', '?', '#'], start);
+        var at = endpoint[start..(end < 0 ? endpoint.Length : end)].LastIndexOf('@');
+        if (at < 0) return (endpoint, username, password, db);
+
+        var userInfo = endpoint.Substring(start, at).Split(':', 2);
+        endpoint = endpoint.Remove(start, at + 1);
+        if (userInfo[0].Length > 0)
+            username = username is null ? Uri.UnescapeDataString(userInfo[0]) : throw RedisConflict("user name");
+        if (userInfo.Length > 1 && userInfo[1].Length > 0)
+            password = password is null
+                ? new Secret("Redis password", Uri.UnescapeDataString(userInfo[1]))
+                : throw RedisConflict("password");
+        return (endpoint, username, password, db);
+    }
+
+    // Never put the URL in this message: it may hold a password.
+    private static InvalidOperationException RedisConflict(string what) =>
+        new($"The Redis {what} is given twice: in the URL and as a separate setting. Remove it from the URL.");
 
     /// <summary>Append a per-worker segment to a local cache directory (OS-native separator).</summary>
     private static string PathJoin(string dir, string segment) => System.IO.Path.Combine(dir, segment);
@@ -201,7 +314,7 @@ public sealed class SccacheStorageSettings
     {
         var list = new List<Secret>();
         if (AzureConnectionString is not null) list.Add(AzureConnectionString);
-        if (RedisPassword is not null) list.Add(RedisPassword);
+        if (ResolveRedis().Password is { } redisPassword) list.Add(redisPassword);
         return list;
     }
 }
