@@ -42,6 +42,38 @@ public sealed class SccacheTests
         Assert.Equal("https://minio.example.com", plan.Environment["SCCACHE_ENDPOINT"]);
     }
 
+    private static string EnvOf(Action<SccacheStorageSettings> storage)
+    {
+        var plan = Sccache.Start(FakeTool(), s => s.WithStorage(b => { b.SetPerWorker(false); storage(b); }));
+        return string.Join("\n", plan.Environment.OrderBy(e => e.Key, StringComparer.Ordinal).Select(e => $"{e.Key}={e.Value}"));
+    }
+
+    // #22: the addressing style never decides the protocol. The whole S3 environment is asserted.
+    [Theory]
+    [InlineData("http://minio:9000", true, "")]
+    [InlineData("https://minio:9000", true, "")]
+    [InlineData("https://acct.r2.cloudflarestorage.com", false, "\nSCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE=true")]
+    [InlineData("http://minio:9000", false, "\nSCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE=true")]
+    // Without a scheme sccache would fall back to HTTP; the path-style default has always been HTTPS and stays so.
+    [InlineData("minio:9000", true, "\nSCCACHE_S3_USE_SSL=true")]
+    [InlineData("minio:9000", false, "\nSCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE=true")]
+    public void Start_S3_Endpoint_Keeps_Its_Scheme(string endpoint, bool usePathStyle, string extra)
+    {
+        Assert.Equal(
+            $"SCCACHE_BUCKET=cache\nSCCACHE_ENDPOINT={endpoint}\nSCCACHE_REGION=auto{extra}",
+            EnvOf(b => b.SetS3("cache", "auto").SetS3Endpoint(endpoint, usePathStyle)));
+    }
+
+    [Theory]
+    [InlineData("http://minio:9000", true, "true")]
+    [InlineData("minio:9000", false, "false")]
+    public void Start_S3_UseSsl_Is_Its_Own_Switch(string endpoint, bool useSsl, string expected)
+    {
+        Assert.Equal(
+            $"SCCACHE_BUCKET=cache\nSCCACHE_ENDPOINT={endpoint}\nSCCACHE_REGION=auto\nSCCACHE_S3_USE_SSL={expected}",
+            EnvOf(b => b.SetS3("cache", "auto").SetS3Endpoint(endpoint).SetS3UseSsl(useSsl)));
+    }
+
     [Fact]
     public void Start_S3_No_Credentials_Public_Bucket()
     {
@@ -81,11 +113,53 @@ public sealed class SccacheTests
         var pwd = new Secret("redis_pwd", "redispwd");
         var plan = Sccache.Start(FakeTool(), s => s.WithStorage(b => b
             .SetRedis("redis://redis.example.com:6379", pwd, db: 2, ttlSeconds: 86400)));
-        Assert.Equal("redis://redis.example.com:6379", plan.Environment["SCCACHE_REDIS"]);
+        Assert.Equal("redis://redis.example.com:6379", plan.Environment["SCCACHE_REDIS_ENDPOINT"]);
+        Assert.False(plan.Environment.ContainsKey("SCCACHE_REDIS"));   // #21: refused next to a password or db
         Assert.Equal("redispwd", plan.Environment["SCCACHE_REDIS_PASSWORD"]);
         Assert.Equal("2", plan.Environment["SCCACHE_REDIS_DB"]);
         Assert.Equal("86400", plan.Environment["SCCACHE_REDIS_EXPIRATION"]);
         Assert.Contains(pwd, plan.Secrets);
+        Assert.Equal(new[] { "--start-server" }, plan.Arguments);
+    }
+
+    [Fact]
+    public void Start_Redis_Backend_With_Username()
+    {
+        Assert.Equal(
+            "SCCACHE_REDIS_ENDPOINT=rediss://redis:6380\nSCCACHE_REDIS_PASSWORD=made-up\nSCCACHE_REDIS_USERNAME=ci",
+            EnvOf(b => b.SetRedis("rediss://redis:6380", new Secret("redis_pwd", "made-up")).SetRedisUsername("ci")));
+    }
+
+    // sccache ignores credentials and ?db= inside SCCACHE_REDIS_ENDPOINT, so they must leave the URL.
+    [Theory]
+    [InlineData("redis://redis:6379", "SCCACHE_REDIS_ENDPOINT=redis://redis:6379")]
+    [InlineData("redis:6379", "SCCACHE_REDIS_ENDPOINT=redis:6379")]
+    [InlineData("redis://redis:6379/?db=12", "SCCACHE_REDIS_DB=12\nSCCACHE_REDIS_ENDPOINT=redis://redis:6379/")]
+    [InlineData("redis://redis?db=1", "SCCACHE_REDIS_DB=1\nSCCACHE_REDIS_ENDPOINT=redis://redis")]
+    [InlineData("redis://:p%40ss@redis:6379", "SCCACHE_REDIS_ENDPOINT=redis://redis:6379\nSCCACHE_REDIS_PASSWORD=p@ss")]
+    [InlineData("rediss://ci:pw@redis:6380/?db=3",
+        "SCCACHE_REDIS_DB=3\nSCCACHE_REDIS_ENDPOINT=rediss://redis:6380/\nSCCACHE_REDIS_PASSWORD=pw\nSCCACHE_REDIS_USERNAME=ci")]
+    [InlineData("redis+unix:///run/redis.sock?db=2", "SCCACHE_REDIS_DB=2\nSCCACHE_REDIS_ENDPOINT=redis+unix:///run/redis.sock")]
+    public void Start_Redis_Url_Parts_Move_To_Their_Own_Variables(string url, string expected)
+        => Assert.Equal(expected, EnvOf(b => b.SetRedis(url)));
+
+    [Fact]
+    public void Start_Redis_Password_In_Url_Becomes_A_Secret()
+    {
+        var plan = Sccache.Start(FakeTool(), s => s.WithStorage(b => b.SetRedis("redis://:p%40ss@redis:6379")));
+        Assert.Equal("p@ss", Assert.Single(plan.Secrets).Reveal());
+    }
+
+    [Theory]
+    [InlineData("redis://:url-pw@redis")]
+    [InlineData("redis://ci@redis")]
+    [InlineData("redis://redis/?db=2")]
+    public void Start_Redis_Value_In_Url_And_Setting_Is_Rejected(string url)
+    {
+        var ex = Assert.Throws<InvalidOperationException>(() => Sccache.Start(FakeTool(), s => s.WithStorage(b => b
+            .SetRedis(url, new Secret("redis_pwd", "other-pw"), db: 1).SetRedisUsername("other"))));
+        Assert.Contains("given twice", ex.Message);
+        Assert.DoesNotContain("-pw", ex.Message);
     }
 
     [Fact]

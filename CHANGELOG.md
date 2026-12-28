@@ -7,6 +7,46 @@ versions follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28 - Redis with a password, and S3 endpoints over the protocol you wrote
+
+### Fixed
+
+- **`SetRedis` with a password or a non-zero `db` stopped the sccache server from starting** (#21). The URL went into
+  `SCCACHE_REDIS`, sccache's deprecated full-URL variable, which refuses to be combined with a separate user name,
+  password or database: `sccache --start-server` exited 2 with *"`username`, `password` and `db` has no effect when
+  `url` is set"*. The URL now goes into `SCCACHE_REDIS_ENDPOINT`. Everyone who passed `password` or `db` was affected,
+  in every earlier version of this package.
+
+  A user name, password or `?db=` inside the URL keeps working. sccache ignores all three inside
+  `SCCACHE_REDIS_ENDPOINT`, so they are taken out of the URL and passed in their own variables, the password as a
+  `Secret`. sccache no longer writes that password to its log.
+
+- **`SetS3Endpoint` used its `usePathStyle` flag to choose the protocol** (#22). It was written out as
+  `SCCACHE_S3_USE_SSL`, which overrides the endpoint's scheme. With the default, `http://minio:9000` was contacted over
+  HTTPS and the server did not start; with `usePathStyle: false`, an `https://` endpoint was contacted over plain HTTP.
+  The endpoint's scheme now decides, and `usePathStyle: false` asks for virtual-host addressing through
+  `SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE` (sccache 0.11.0 or newer; older versions ignore it and use path style).
+
+### Added
+
+- `SetRedisUsername(name)` / `RedisUsername`, for a Redis with ACL users (`SCCACHE_REDIS_USERNAME`) (#21).
+- `SetS3UseSsl(bool)` / `S3UseSsl`, to override the endpoint's scheme on purpose (#22).
+
+### After upgrading
+
+- **If you pass `usePathStyle: false` only to reach an `http://` server, remove it.** It now does what its name says,
+  and the bucket is looked up as `bucket.host`.
+- **If you pass `usePathStyle: false` with an `https://` endpoint**, the connection is now encrypted; until now it was
+  not.
+- An endpoint without a scheme keeps the protocol it had: HTTPS by default, HTTP with `usePathStyle: false`. Write the
+  scheme to be explicit.
+- A password inside a Redis URL is now percent-decoded, as in any URL. If yours contains a literal `%` followed by two
+  hexadecimal digits, write the `%` as `%25`, or better, pass the password as the `Secret` argument.
+- A value given both in the Redis URL and as a separate setting throws `InvalidOperationException`.
+- If `SCCACHE_REDIS` is set in the environment the build runs in, unset it: sccache accepts only one of the two
+  variables.
+- If your own code reads `SCCACHE_REDIS` from the plan's environment, read `SCCACHE_REDIS_ENDPOINT` instead.
+
 ## [0.2.0] - 2026-11-20 - .NET 11 in, .NET 8 and .NET 9 out
 
 ### Changed

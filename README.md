@@ -97,12 +97,16 @@ Run `dotnet tamp BuildService` once → cold cache, all crates compiled. Run aga
 | Backend | Setter | Env vars set | Best for |
 |---|---|---|---|
 | Local disk | `SetLocal(dir, cacheSize?)` | `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE` | Single-developer machine, single-runner CI |
-| Amazon S3 | `SetS3(bucket, region, keyPrefix?)` + optional `SetS3Endpoint(...)` / `SetS3NoCredentials()` | `SCCACHE_BUCKET`, `SCCACHE_REGION`, `SCCACHE_S3_KEY_PREFIX`, `SCCACHE_ENDPOINT`, `SCCACHE_S3_NO_CREDENTIALS` | Multi-runner CI on AWS; also works with MinIO / R2 via endpoint override |
+| Amazon S3 | `SetS3(bucket, region, keyPrefix?)` + optional `SetS3Endpoint(endpoint, usePathStyle?)` / `SetS3UseSsl(bool)` / `SetS3NoCredentials()` | `SCCACHE_BUCKET`, `SCCACHE_REGION`, `SCCACHE_S3_KEY_PREFIX`, `SCCACHE_ENDPOINT`, `SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE`, `SCCACHE_S3_USE_SSL`, `SCCACHE_S3_NO_CREDENTIALS` | Multi-runner CI on AWS; also works with MinIO / R2 via endpoint override |
 | Azure Blob | `SetAzureBlob(container, Secret connString, keyPrefix?)` | `SCCACHE_AZURE_BLOB_CONTAINER`, `SCCACHE_AZURE_CONNECTION_STRING`, `SCCACHE_AZURE_KEY_PREFIX` | Azure-hosted CI (App Service / ADO pipelines) |
 | Google Cloud Storage | `SetGcs(bucket, keyPath?, rwMode?, keyPrefix?)` | `SCCACHE_GCS_BUCKET`, `SCCACHE_GCS_KEY_PATH`, `SCCACHE_GCS_RW_MODE`, `SCCACHE_GCS_KEY_PREFIX` | GCP-hosted CI |
-| Redis | `SetRedis(url, Secret? password, db?, ttlSeconds?)` | `SCCACHE_REDIS`, `SCCACHE_REDIS_PASSWORD`, `SCCACHE_REDIS_DB`, `SCCACHE_REDIS_EXPIRATION` | Self-hosted CI with a Redis pool |
+| Redis | `SetRedis(url, Secret? password, db?, ttlSeconds?)` + optional `SetRedisUsername(name)` | `SCCACHE_REDIS_ENDPOINT`, `SCCACHE_REDIS_USERNAME`, `SCCACHE_REDIS_PASSWORD`, `SCCACHE_REDIS_DB`, `SCCACHE_REDIS_EXPIRATION` | Self-hosted CI with a Redis pool |
 | Memcached | `SetMemcached(endpoint, ttlSeconds?)` | `SCCACHE_MEMCACHED`, `SCCACHE_MEMCACHED_EXPIRATION` | Self-hosted CI with memcached |
 | GitHub Actions cache | `SetGitHubActionsCache(version?)` | `SCCACHE_GHA_ENABLED=true`, `SCCACHE_GHA_VERSION` | GitHub Actions — uses the actions cache as backend, no separate infra |
+
+**S3-compatible servers.** Write the scheme in the endpoint, and sccache connects with it: `SetS3Endpoint("http://minio:9000")` is plain HTTP, `SetS3Endpoint("https://<account>.r2.cloudflarestorage.com")` is TLS. `SetS3UseSsl(bool)` overrides the scheme. The bucket is addressed as `host/bucket`; `usePathStyle: false` switches to `bucket.host`, which needs sccache 0.11.0 or newer and a DNS name for the bucket.
+
+**Redis.** Give the password as the `Secret` argument, not in the URL. If the URL does hold a user name, a password or `?db=N`, they are moved into their own variables, because sccache ignores them inside `SCCACHE_REDIS_ENDPOINT`. A value given both ways is an error.
 
 Backends are **mutually exclusive** — set one, validation enforces this at `ToCommandPlan` time:
 
@@ -164,6 +168,8 @@ Backend credentials that flow through env vars use `Tamp.Core.Secret`:
 
 - `SetAzureBlob(container, Secret connectionString, ...)`
 - `SetRedis(url, Secret? password, ...)`
+
+A password inside the URL given to `SetRedis` is turned into a `Secret` as well.
 
 These are `Reveal()`'d into the env dictionary at exec time, and the `Secret` instance is listed in `CommandPlan.Secrets` so Tamp's process trace masks the value in printed output.
 
